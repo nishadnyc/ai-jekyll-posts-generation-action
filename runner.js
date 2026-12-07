@@ -1,9 +1,14 @@
 const fs = require("fs");
 const path = require("path");
-const https = require("https");
 
 const githubToken = process.env.GITHUB_TOKEN;
+// Kept for compatibility: the blog workflow still passes ollama-api-key.
+// Local Ollama needs no key, so it is accepted but not used.
 const ollamaKey = process.env.OLLAMA_API_KEY;
+
+// Local Ollama by default; override with OLLAMA_HOST / OLLAMA_MODEL if needed.
+const ollamaHost = (process.env.OLLAMA_HOST || "http://localhost:11434").replace(/\/$/, "");
+const ollamaModel = process.env.OLLAMA_MODEL || "gemma3:4b";
 
 // FIX 1: Explicitly grab index [0] to extract ONLY the username string
 const repoEnv = process.env.GITHUB_REPOSITORY || "";
@@ -15,35 +20,19 @@ const postsDir = path.join(userWorkspace, "_posts");
 
 if (!fs.existsSync(postsDir)) fs.mkdirSync(postsDir, { recursive: true });
 
-// Utility: Make HTTPS request
-function makeRequest(url, method = "GET", headers = {}, body = null) {
-  return new Promise((resolve, reject) => {
-    const requestHeaders = { "User-Agent": "GitHub-Actions-Bot", ...headers };
-    const urlObj = new URL(url);
-
-    const options = {
-      hostname: urlObj.hostname,
-      path: urlObj.pathname + urlObj.search,
-      method,
-      headers: requestHeaders,
-    };
-
-    const req = https.request(options, (res) => {
-      let data = "";
-      res.on("data", (chunk) => (data += chunk));
-      res.on("end", () => {
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          resolve({ status: res.statusCode, data });
-        } else {
-          reject(new Error(`HTTP ${res.statusCode}: ${data}`));
-        }
-      });
-    });
-
-    req.on("error", reject);
-    if (body) req.write(JSON.stringify(body));
-    req.end();
+// Utility: Make an HTTP(S) request (fetch handles both http://localhost and https://)
+async function makeRequest(url, method = "GET", headers = {}, body = null, timeoutMs = 30000) {
+  const res = await fetch(url, {
+    method,
+    headers: { "User-Agent": "GitHub-Actions-Bot", ...headers },
+    body: body ? JSON.stringify(body) : null,
+    signal: AbortSignal.timeout(timeoutMs),
   });
+  const data = await res.text();
+  if (res.status >= 200 && res.status < 300) {
+    return { status: res.status, data };
+  }
+  throw new Error(`HTTP ${res.status}: ${data}`);
 }
 
 // Fetch authenticated GitHub username
@@ -55,8 +44,9 @@ async function getPublicRepos() {
   while (true) {
     const url = `https://api.github.com/users/${username}/repos?type=public&page=${page}&per_page=100`;
     const res = await makeRequest(url, "GET", {
-      Authorization: `token ${githubToken}`,
-      Accept: "application/vnd.github.v3+json",
+      Authorization: `Bearer ${githubToken}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
     });
 
     const data = JSON.parse(res.data);
@@ -83,8 +73,9 @@ async function getPublicRepos() {
 async function getLastCommitDate(repo) {
   const url = `https://api.github.com/repos/${username}/${repo.name}/commits?per_page=1`;
   const res = await makeRequest(url, "GET", {
-    Authorization: `token ${githubToken}`,
-    Accept: "application/vnd.github.v3+json",
+    Authorization: `Bearer ${githubToken}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
   });
 
   const data = JSON.parse(res.data);
@@ -100,7 +91,7 @@ async function getReadme(repo) {
   const url = `https://api.github.com/repos/${username}/${repo.name}/readme`;
   try {
     const res = await makeRequest(url, "GET", {
-      Authorization: `token ${githubToken}`,
+      Authorization: `Bearer ${githubToken}`,
       Accept: "application/vnd.github.v3.raw",
     });
     return res.data;
@@ -110,7 +101,7 @@ async function getReadme(repo) {
   }
 }
 
-// Call Ollama Cloud API
+// Call the local Ollama API (started by the action itself, see action.yml)
 async function generateArticle(readme) {
   const prompt =
     "You are a technical writer. Write a comprehensive blog article about the software project described in the README below.\n\n" +
@@ -127,15 +118,21 @@ async function generateArticle(readme) {
     "README:\n" +
     readme;
 
-  const res = await makeRequest(
-    "https://ollama.com/api/generate",
-    "POST",
-    {
-      Authorization: `Bearer ${ollamaKey}`,
-      "Content-Type": "application/json",
-    },
-    { model: "gemma4:31b-cloud", prompt, stream: false },
-  );
+  let res;
+  try {
+    res = await makeRequest(
+      `${ollamaHost}/api/generate`,
+      "POST",
+      { "Content-Type": "application/json" },
+      { model: ollamaModel, prompt, stream: false },
+      600000,
+    );
+  } catch (err) {
+    // Generation failures must fail the run, not silently skip (that is
+    // how the blog died quietly when Ollama Cloud started returning 402).
+    err.isGenerationError = true;
+    throw err;
+  }
 
   const data = JSON.parse(res.data);
   return data.response || "";
@@ -232,6 +229,7 @@ function removeOrphanedPosts(repoNames) {
     let created = 0;
     let updated = 0;
     let skipped = 0;
+    let generationFailures = 0;
 
     for (const repo of repos) {
       process.stdout.write(`Processing ${repo.name}... `);
@@ -271,15 +269,26 @@ function removeOrphanedPosts(repoNames) {
         console.log(`  ${isNew ? "Created" : "Updated"}: ${filename}`);
         isNew ? created++ : updated++;
       } catch (err) {
-        console.log(`Error: ${err.message}`);
-        skipped++;
+        if (err.isGenerationError) {
+          console.log(`Generation FAILED: ${err.message}`);
+          generationFailures++;
+        } else {
+          console.log(`Error: ${err.message}`);
+          skipped++;
+        }
       }
     }
 
     removeOrphanedPosts(repos.map((r) => r.name));
     console.log(
-      `\nSummary: ${created} created, ${updated} updated, ${skipped} skipped`,
+      `\nSummary: ${created} created, ${updated} updated, ${skipped} skipped, ${generationFailures} generation failures`,
     );
+    if (generationFailures > 0) {
+      console.error(
+        "Article generation failed for at least one repo — failing the run so it cannot pass silently.",
+      );
+      process.exit(1);
+    }
   } catch (err) {
     console.error("Fatal error:", err.message);
     process.exit(1);
