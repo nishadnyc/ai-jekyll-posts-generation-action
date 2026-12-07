@@ -106,8 +106,10 @@ async function generateArticle(readme) {
   // Long READMEs overflow the model's default context window (Ollama
   // serves gemma3 with num_ctx 4096 unless told otherwise — the
   // crawler-maze README killed the 2026-12-07 run with HTTP 400).
-  // Cap the README and request a 32k context so prompt + article fit.
-  const MAX_README_CHARS = 60000;
+  // Its README is ~78k chars of token-dense stats (~48k tokens), so
+  // cap the README hard and request a 16k context: prompt + article
+  // fit with room to spare, and prompt processing stays fast.
+  const MAX_README_CHARS = 16000;
   if (readme.length > MAX_README_CHARS) {
     console.log(
       `  README is ${readme.length} chars, truncating to ${MAX_README_CHARS} for the prompt`,
@@ -139,7 +141,7 @@ async function generateArticle(readme) {
         model: ollamaModel,
         prompt,
         stream: false,
-        options: { num_ctx: 32768 },
+        options: { num_ctx: 16384 },
       },
       600000,
     );
