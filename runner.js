@@ -106,16 +106,11 @@ async function generateArticle(readme) {
   // Long READMEs overflow the model's default context window (Ollama
   // serves gemma3 with num_ctx 4096 unless told otherwise — the
   // crawler-maze README killed the 2026-12-07 run with HTTP 400).
-  // Its README is ~78k chars of token-dense stats (~48k tokens), so
-  // cap the README hard and request a 16k context: prompt + article
-  // fit with room to spare, and prompt processing stays fast.
-  const MAX_README_CHARS = 16000;
-  if (readme.length > MAX_README_CHARS) {
-    console.log(
-      `  README is ${readme.length} chars, truncating to ${MAX_README_CHARS} for the prompt`,
-    );
-    readme = readme.substring(0, MAX_README_CHARS);
-  }
+  // The full README always goes in (no truncation — the article should
+  // be written from the whole thing); the generate call below requests
+  // a 65536-token context, which fits the largest current README
+  // (~78k chars ≈ 48k tokens) plus the article, and gemma3:4b supports
+  // up to 128k.
   const prompt =
     "You are a technical writer. Write a comprehensive blog article about the software project described in the README below.\n\n" +
     "Rules:\n" +
@@ -141,9 +136,9 @@ async function generateArticle(readme) {
         model: ollamaModel,
         prompt,
         stream: false,
-        options: { num_ctx: 16384 },
+        options: { num_ctx: 65536 },
       },
-      600000,
+      1800000,
     );
   } catch (err) {
     // Generation failures must fail the run, not silently skip (that is
