@@ -1,21 +1,24 @@
 # Automated Repo Article Generator
 
-A GitHub Action that automatically scans your public repositories, generates comprehensive blog articles from their READMEs using the Ollama Cloud AI, and publishes them as dated Jekyll `_posts` markdown files.
+A GitHub Action that automatically scans your public repositories, generates comprehensive blog articles from their READMEs using a local Ollama model running inside the GitHub Actions runner, and publishes them as dated Jekyll `_posts` markdown files. No Ollama Cloud account, API credits, or subscription needed.
 
 ## How It Works
 
-1. Fetches all public, non-archived repositories for the authenticated user
-2. Checks each repo's last commit date against any existing post
-3. If a repo has a new commit since the last generated post, fetches its `README.md`
-4. Sends the README to Ollama Cloud (`gemma4:31b-cloud`) to generate a full blog article
-5. Writes the article as a dated `_posts/YYYY-MM-DD-repo-name.md` file
-6. Removes posts for repos that have been deleted
-7. Commits and pushes all changes back to your repository
+1. Installs Ollama inside the runner and starts it on `http://localhost:11434`
+2. Pulls the configured local model (default `gemma3:4b`)
+3. Fetches all public, non-archived repositories for the authenticated user
+4. Checks each repo's last commit date against any existing post
+5. If a repo has a new commit since the last generated post, fetches its `README.md`
+6. Sends the README to the local Ollama server to generate a full blog article
+7. Writes the article as a dated `_posts/YYYY-MM-DD-repo-name.md` file
+8. Removes posts for repos that have been deleted
+9. Commits and pushes all changes back to your repository
+
+If article generation fails for any repo, the run fails — it no longer reports success while generating nothing.
 
 ## Requirements
 
 - A Jekyll-based blog repository (e.g. GitHub Pages)
-- An [Ollama Cloud](https://ollama.com) account and API key
 - Workflow write permissions enabled
 
 ## Usage
@@ -46,29 +49,24 @@ jobs:
 
 ## Inputs
 
-| Input            | Description                                              | Required | Default               |
-| ---------------- | -------------------------------------------------------- | -------- | --------------------- |
-| `github-token`   | GitHub token used to read repo contents and push changes | No       | `${{ github.token }}` |
-| `ollama-api-key` | API key for Ollama Cloud authentication                  | Yes      | —                     |
+| Input            | Description                                                         | Required | Default                  |
+| ---------------- | ------------------------------------------------------------------- | -------- | ------------------------ |
+| `github-token`   | GitHub token used to read repo contents and push changes            | No       | `${{ github.token }}`    |
+| `ollama-api-key` | Kept for compatibility with existing workflows; accepted, not used  | Yes      | —                        |
+| `ollama-model`   | Local Ollama model to pull and generate with                        | No       | `gemma3:4b`              |
+| `ollama-host`    | Base URL of the Ollama server the action starts inside the runner   | No       | `http://localhost:11434` |
 
 ## Setup
 
-### 1. Add your Ollama API key
-
-Go to your repository **Settings → Secrets and variables → Actions → New repository secret** and add:
-
-- Name: `OLLAMA_API_KEY`
-- Value: your Ollama Cloud API key
-
-### 2. Enable write permissions
+### 1. Enable write permissions
 
 Go to **Settings → Actions → General → Workflow permissions** and select **Read and write permissions**.
 
-### 3. Add the workflow file
+### 2. Add the workflow file
 
 Create `.github/workflows/generate-posts.yml` in your Jekyll repo with the usage example above.
 
-### 4. Trigger manually or wait for schedule
+### 3. Trigger manually or wait for schedule
 
 Use the **Actions** tab → **Daily Repo Article Generator** → **Run workflow** to trigger it immediately, or wait for the daily cron.
 
@@ -94,6 +92,7 @@ excerpt: "First 100 characters of the generated article..."
 - **Cleans up deleted repos** — removes posts for repos that no longer exist
 - **No duplicate posts** — replaces the old dated file only when the commit date has changed
 - **Skips repos without a README** — silently moves on if no README is found
+- **Fails loudly** — a generation error fails the run instead of being counted as a skip
 
 ## License
 
