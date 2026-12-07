@@ -1,5 +1,5 @@
 name: "AI Jekyll Posts Generator"
-description: "Scans public repositories, generates blog posts using Ollama Cloud, and writes them to a directory."
+description: "Scans public repositories, generates blog posts using a local Ollama model running inside the runner, and writes them to a directory."
 branding:
   icon: "book"
   color: "green"
@@ -9,8 +9,16 @@ inputs:
     required: true
     default: ${{ github.token }}
   ollama-api-key:
-    description: "The API key for authentication with the Ollama Cloud platform"
+    description: "Kept for compatibility with existing workflows. Local Ollama needs no API key, so this is accepted but not used."
     required: true
+  ollama-model:
+    description: "Local Ollama model to pull and generate with"
+    required: false
+    default: "gemma3:4b"
+  ollama-host:
+    description: "Base URL of the Ollama server the action starts inside the runner"
+    required: false
+    default: "http://localhost:11434"
 
 runs:
   using: "composite"
@@ -20,6 +28,23 @@ runs:
       with:
         node-version: "24"
 
+    - name: Install Ollama
+      run: curl -fsSL https://ollama.com/install.sh | sh
+      shell: bash
+
+    - name: Start Ollama and pull model
+      run: |
+        nohup ollama serve > ollama.log 2>&1 &
+        for i in $(seq 1 60); do
+          if curl -s http://localhost:11434/api/tags > /dev/null; then
+            break
+          fi
+          sleep 2
+        done
+        curl -s http://localhost:11434/api/tags > /dev/null || { echo "Ollama did not start"; cat ollama.log; exit 1; }
+        ollama pull "${{ inputs.ollama-model }}"
+      shell: bash
+
     - name: Run Article Generation Script
       run: node runner.js
       shell: bash
@@ -27,6 +52,8 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         OLLAMA_API_KEY: ${{ inputs.ollama-api-key }}
+        OLLAMA_HOST: ${{ inputs.ollama-host }}
+        OLLAMA_MODEL: ${{ inputs.ollama-model }}
         # Pass the caller repository tracking context
         GITHUB_REPOSITORY: ${{ github.repository }}
         # Pass the explicit workspace root path to Node
@@ -35,7 +62,7 @@ runs:
     - name: Configure Git Credentials
       run: |
         git config --local user.name "${{ github.actor }}"
-        git config --local user.email "${{ github.actor_id }}+${{ github.actor }}@://github.com"
+        git config --local user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
       shell: bash
 
     - name: Commit and Push Changes
