@@ -103,6 +103,14 @@ async function getReadme(repo) {
 
 // Call the local Ollama API (started by the action itself, see action.yml)
 async function generateArticle(readme) {
+  // Long READMEs overflow the model's default context window (Ollama
+  // serves gemma3 with num_ctx 4096 unless told otherwise — the
+  // crawler-maze README killed the 2026-12-07 run with HTTP 400).
+  // The full README always goes in (no truncation — the article should
+  // be written from the whole thing); the generate call below requests
+  // a 65536-token context, which fits the largest current README
+  // (~78k chars ≈ 48k tokens) plus the article, and gemma3:4b supports
+  // up to 128k.
   const prompt =
     "You are a technical writer. Write a comprehensive blog article about the software project described in the README below.\n\n" +
     "Rules:\n" +
@@ -124,8 +132,13 @@ async function generateArticle(readme) {
       `${ollamaHost}/api/generate`,
       "POST",
       { "Content-Type": "application/json" },
-      { model: ollamaModel, prompt, stream: false },
-      600000,
+      {
+        model: ollamaModel,
+        prompt,
+        stream: false,
+        options: { num_ctx: 65536 },
+      },
+      1800000,
     );
   } catch (err) {
     // Generation failures must fail the run, not silently skip (that is
