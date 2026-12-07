@@ -1,5 +1,7 @@
 const fs = require("fs");
 const path = require("path");
+const http = require("http");
+const https = require("https");
 
 const githubToken = process.env.GITHUB_TOKEN;
 // Kept for compatibility: the blog workflow still passes ollama-api-key.
@@ -20,19 +22,47 @@ const postsDir = path.join(userWorkspace, "_posts");
 
 if (!fs.existsSync(postsDir)) fs.mkdirSync(postsDir, { recursive: true });
 
-// Utility: Make an HTTP(S) request (fetch handles both http://localhost and https://)
-async function makeRequest(url, method = "GET", headers = {}, body = null, timeoutMs = 30000) {
-  const res = await fetch(url, {
-    method,
-    headers: { "User-Agent": "GitHub-Actions-Bot", ...headers },
-    body: body ? JSON.stringify(body) : null,
-    signal: AbortSignal.timeout(timeoutMs),
+// Utility: Make an HTTP(S) request with Node's http/https modules.
+// Deliberately NOT fetch: undici (Node's fetch) gives up waiting for
+// response headers after 300s by default, and a non-streaming local
+// generate sends no headers until the article is fully written —
+// that 300s wall is what killed the crawler-maze generation in run
+// 47859494393 ("fetch failed" at exactly ~300s). http/https have no
+// such default; timeoutMs is a socket-inactivity timeout, and 0
+// disables it (needed for the long silent prompt-processing phase).
+function makeRequest(url, method = "GET", headers = {}, body = null, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const urlObj = new URL(url);
+    const lib = urlObj.protocol === "http:" ? http : https;
+    const req = lib.request(
+      {
+        hostname: urlObj.hostname,
+        port: urlObj.port || (urlObj.protocol === "http:" ? 80 : 443),
+        path: urlObj.pathname + urlObj.search,
+        method,
+        headers: { "User-Agent": "GitHub-Actions-Bot", ...headers },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({ status: res.statusCode, data });
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}: ${data}`));
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    if (timeoutMs) {
+      req.setTimeout(timeoutMs, () =>
+        req.destroy(new Error(`Request timed out after ${timeoutMs}ms`)),
+      );
+    }
+    if (body) req.write(JSON.stringify(body));
+    req.end();
   });
-  const data = await res.text();
-  if (res.status >= 200 && res.status < 300) {
-    return { status: res.status, data };
-  }
-  throw new Error(`HTTP ${res.status}: ${data}`);
 }
 
 // Fetch authenticated GitHub username
@@ -138,7 +168,7 @@ async function generateArticle(readme) {
         stream: false,
         options: { num_ctx: 65536 },
       },
-      1800000,
+      0,
     );
   } catch (err) {
     // Generation failures must fail the run, not silently skip (that is
