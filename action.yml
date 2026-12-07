@@ -32,6 +32,19 @@ runs:
       run: curl -fsSL https://ollama.com/install.sh | sh
       shell: bash
 
+    # Runners are wiped after every job, so without this the model
+    # (~3.3 GB for gemma3:4b) is downloaded from scratch on every run —
+    # roughly 100 GB a month on the daily schedule. The cache is keyed
+    # by the model input, and the daily run keeps it from ever hitting
+    # GitHub's 7-day idle eviction.
+    - name: Cache the Ollama model
+      uses: actions/cache@v4
+      with:
+        path: ~/.ollama/models
+        key: ollama-models-${{ inputs.ollama-model }}
+        restore-keys: |
+          ollama-models-
+
     - name: Start Ollama and pull model
       run: |
         nohup ollama serve > ollama.log 2>&1 &
