@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const https = require("https");
+const { execSync } = require("child_process");
 
 const githubToken = process.env.GITHUB_TOKEN;
 // Kept for compatibility: the blog workflow still passes ollama-api-key.
@@ -26,6 +27,187 @@ const userWorkspace = process.env.USER_WORKSPACE || process.cwd();
 const postsDir = path.join(userWorkspace, "_posts");
 
 if (!fs.existsSync(postsDir)) fs.mkdirSync(postsDir, { recursive: true });
+
+// ---------------------------------------------------------------------------
+// The Backup Dog — a failsafe watchdog for this run.
+//
+// Before each article, the generator leashes a tiny scheduled workflow
+// (the dog) into the blog repo, set to wake 45 minutes later: the
+// 40-minute article budget plus slack. Every article re-leashes it, so
+// while the main run is healthy the dog never wakes. If the main run
+// dies, the dog wakes, judges the run (success / still running /
+// failed), and fetches exactly one fresh main run if there is a corpse.
+// A clean finish takes the dog home: the file is deleted and nothing is
+// left behind. Every leash, bump and verdict is logged (the leash log),
+// so the intended behaviour is visible in the run log while it happens.
+// ---------------------------------------------------------------------------
+const DOG_FILE = ".github/workflows/blog-watchdog.yml";
+const DOG_BUMP_MINUTES = 45;
+const MAIN_WORKFLOW = process.env.GITHUB_WORKFLOW || "daily-blog-generation.yml";
+const RUN_ID = process.env.GITHUB_RUN_ID || "local";
+let dogRevivalsUsed = 0;
+let dogArmed = false;
+
+function git(args) {
+  return execSync(`git -C "${userWorkspace}" ${args}`, { encoding: "utf8" });
+}
+
+let gitIdentitySet = false;
+function ensureGitIdentity() {
+  if (gitIdentitySet) return;
+  gitIdentitySet = true;
+  try {
+    git('config user.name "github-actions[bot]"');
+    git('config user.email "41898282+github-actions[bot]@users.noreply.github.com"');
+  } catch {}
+}
+
+// Commit + push specific paths. Never throws: on any failure the
+// end-of-run sweep commit in action.yml picks the changes up instead.
+function commitAndPush(paths, message) {
+  try {
+    ensureGitIdentity();
+    git(`add -- ${paths.map((p) => `"${p}"`).join(" ")}`);
+    if (!git("diff --cached --name-only").trim()) return false;
+    git(`commit -m "${message.replace(/["$`\\]/g, "")}"`);
+    try {
+      git("push");
+    } catch {
+      git("pull --rebase");
+      git("push");
+    }
+    return true;
+  } catch (e) {
+    console.log(
+      `    (commit/push skipped: ${e.message} — the sweep commit will catch it)`,
+    );
+    return false;
+  }
+}
+
+function dogYaml(deadline) {
+  const cron = `${deadline.getUTCMinutes()} ${deadline.getUTCHours()} ${deadline.getUTCDate()} ${deadline.getUTCMonth() + 1} *`;
+  return `name: Backup Dog
+run-name: "Backup Dog watching run ${RUN_ID}"
+on:
+  schedule:
+    - cron: "${cron}"
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: write
+env:
+  GUARDED_RUN_ID: "${RUN_ID}"
+  REVIVALS_USED: "${dogRevivalsUsed}"
+  MAIN_WORKFLOW: "${MAIN_WORKFLOW}"
+  DOG_FILE: ".github/workflows/blog-watchdog.yml"
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Judge the main run
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          set -u
+          echo "Backup Dog woke up — checking on main run $GUARDED_RUN_ID"
+          STATUS=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GUARDED_RUN_ID --jq .status || echo unknown)
+          CONCLUSION=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GUARDED_RUN_ID --jq .conclusion || echo unknown)
+          echo "Main run $GUARDED_RUN_ID — status: $STATUS, conclusion: $CONCLUSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          unleash() {
+            git rm -q $DOG_FILE || rm -f $DOG_FILE
+            git add -A
+            git commit -q -m "Backup Dog: leash off — standing down" || true
+            git pull --rebase -q || true
+            git push -q || true
+          }
+          if [ "$STATUS" = "completed" ] && [ "$CONCLUSION" = "success" ]; then
+            echo "Main finished clean. Sweeping the dog house..."
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/blog-watchdog.yml/runs?per_page=100" --jq ".workflow_runs[].id" | while read -r rid; do
+              if [ -n "$rid" ] && [ "$rid" != "$GITHUB_RUN_ID" ]; then
+                gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$rid" || true
+              fi
+            done
+            unleash
+            exit 0
+          fi
+          if [ "$STATUS" != "completed" ]; then
+            echo "Main is still out there. Re-leashing for another 45 minutes."
+            NEWCRON=$(date -u -d "+45 minutes" "+%M %H %d %m")
+            sed -i -E "s|- cron: .*|- cron: \\"$NEWCRON *\\"|" $DOG_FILE
+            git add $DOG_FILE
+            git commit -q -m "Backup Dog: re-leashed for 45 more minutes" || true
+            git pull --rebase -q || true
+            git push -q || true
+            exit 0
+          fi
+          echo "Main run did not make it (conclusion: $CONCLUSION)"
+          if [ "$REVIVALS_USED" -ge 1 ]; then
+            echo "Already fetched help once — standing down. The daily schedule takes it from here."
+            unleash
+            exit 0
+          fi
+          echo "Fetching a fresh main run..."
+          gh workflow run "$MAIN_WORKFLOW" --repo $GITHUB_REPOSITORY
+          sleep 10
+          NEWID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=workflow_dispatch&per_page=5" --jq ".workflow_runs[0].id")
+          NEWCRON=$(date -u -d "+45 minutes" "+%M %H %d %m")
+          sed -i -E "s|- cron: .*|- cron: \\"$NEWCRON *\\"|" $DOG_FILE
+          sed -i -E "s|GUARDED_RUN_ID: .*|GUARDED_RUN_ID: \\"$NEWID\\"|" $DOG_FILE
+          sed -i -E "s|REVIVALS_USED: .*|REVIVALS_USED: \\"1\\"|" $DOG_FILE
+          sed -i -E "s|run-name: .*|run-name: \\"Backup Dog watching run $NEWID\\"|" $DOG_FILE
+          git add $DOG_FILE
+          git commit -q -m "Backup Dog: fetched a fresh main run ($NEWID)" || true
+          git pull --rebase -q || true
+          git push -q || true
+`;
+}
+
+// (Re)write the dog file with a fresh 45-minute deadline and push it, so
+// the leash on the remote always covers the work happening right now.
+function leashTheDog(covering) {
+  const deadline = new Date(Date.now() + DOG_BUMP_MINUTES * 60 * 1000);
+  const full = path.join(userWorkspace, DOG_FILE);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, dogYaml(deadline));
+  dogArmed = true;
+  console.log(
+    `    Backup Dog leashed until ${deadline.toISOString()} (covering ${covering})`,
+  );
+  commitAndPush([DOG_FILE], `Backup Dog: leashed for ${covering}`);
+}
+
+// If a dog file was checked out with the repo, a dead run (or a dog)
+// left it behind. Adopt its revival count, clear it locally, and let
+// this run re-leash as needed — the end of the run sorts the rest out.
+function adoptDog() {
+  const full = path.join(userWorkspace, DOG_FILE);
+  try {
+    const y = fs.readFileSync(full, "utf8");
+    const m = y.match(/REVIVALS_USED: "(\d+)"/);
+    if (m) dogRevivalsUsed = parseInt(m[1], 10) || 0;
+    fs.unlinkSync(full);
+    dogArmed = true;
+    console.log(
+      `Backup Dog: found a leftover leash (revivals already used: ${dogRevivalsUsed}) — taking over the watch.`,
+    );
+  } catch {}
+}
+
+// Clean finish: delete the dog file and commit the deletion, so a
+// healthy run leaves no watchdog behind.
+function takeTheDogHome() {
+  if (!dogArmed) return;
+  const full = path.join(userWorkspace, DOG_FILE);
+  try {
+    fs.unlinkSync(full);
+  } catch {}
+  commitAndPush([DOG_FILE], "Backup Dog: main finished clean — dog is home, leash off");
+  console.log("Backup Dog: main finished clean — dog is home, leash off.");
+}
 
 // Utility: Make an HTTP(S) request with Node's http/https modules.
 // Deliberately NOT fetch: undici (Node's fetch) gives up waiting for
@@ -800,6 +982,8 @@ function removeOrphanedPosts(repoNames) {
     const repos = await getPublicRepos();
     console.log(`Found ${repos.length} public repositories\n`);
 
+    adoptDog();
+
     let created = 0;
     let updated = 0;
     let skipped = 0;
@@ -833,6 +1017,10 @@ function removeOrphanedPosts(repoNames) {
           continue;
         }
 
+        // Leash the Backup Dog before the expensive part: if this run
+        // dies mid-article, the dog wakes in 45 minutes, finds the
+        // corpse, and fetches one fresh run to finish the job.
+        leashTheDog(repo.name);
         console.log("Generating article (segmented)...");
         const article = await generateArticle(repo, readme);
 
@@ -847,6 +1035,11 @@ function removeOrphanedPosts(repoNames) {
         );
         console.log(`  ${isNew ? "Created" : "Updated"}: ${filename}`);
         isNew ? created++ : updated++;
+
+        // Commit this article right away — a later failure (or a dead
+        // run) must not take finished articles down with it. A revived
+        // run then only redoes the repos that never landed.
+        commitAndPush(["_posts/"], `Fresh article: ${repo.name}`);
       } catch (err) {
         if (err.isGenerationError) {
           console.log(`Generation FAILED: ${err.message}`);
@@ -872,12 +1065,16 @@ function removeOrphanedPosts(repoNames) {
     // Orphan cleanup only when the loop actually finished; on an early
     // stop, unprocessed repos' posts must not be mistaken for orphans.
     if (completedLoop) {
+      if (dogArmed) leashTheDog("the final sweep");
       removeOrphanedPosts(repos.map((r) => r.name));
     }
     console.log(
       `\nSummary: ${created} created, ${updated} updated, ${skipped} skipped, ${generationFailures} generation failures`,
     );
     if (generationFailures > 0) {
+      // Leave the Backup Dog leashed to this run: when it wakes, it
+      // finds this run failed and fetches one fresh run to retry.
+      if (dogArmed) leashTheDog("one last check on this run");
       // The commit step in action.yml runs with `if: always()`, so the
       // good articles above are committed and pushed BEFORE this exit
       // code fails the run (Nishad's policy, 2026-12-07: commit the good
@@ -887,6 +1084,8 @@ function removeOrphanedPosts(repoNames) {
       );
       process.exit(1);
     }
+    // Clean finish: take the dog home so no watchdog file is left behind.
+    if (completedLoop) takeTheDogHome();
   } catch (err) {
     console.error("Fatal error:", err.message);
     process.exit(1);

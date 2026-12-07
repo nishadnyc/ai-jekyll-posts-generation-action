@@ -104,6 +104,10 @@ Generation is segmented, not one big prompt:
 4. A failing section goes through a bounded repair ladder (complaint → simplified → bullets-then-expand); optional sections may be skipped, and a per-article time budget plus a cross-repo circuit breaker keep failures bounded.
 5. Good articles are committed even if another repo fails; the run then still fails loudly.
 
+## The Backup Dog
+
+Every article is committed and pushed the moment it is finished, and the run travels with a watchdog — the Backup Dog. Before each article, the generator leashes a tiny scheduled workflow into the blog repository, set to wake 45 minutes later (the per-article budget plus slack), and every finished article bumps the leash. While the run is healthy, the dog never wakes. If the run dies, the dog wakes, judges the run — finished clean, still running, or dead — and, only for a corpse, fetches exactly one fresh run to finish the job. A clean finish takes the dog home: the file is deleted and nothing is left behind. Every leash and verdict is printed in the logs, so you can watch the dog work.
+
 ## License
 
 MIT
