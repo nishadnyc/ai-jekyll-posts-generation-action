@@ -124,6 +124,14 @@ jobs:
             git pull --rebase -q || true
             git push -q || true
           }
+          releash() {
+            NEWCRON=$(date -u -d "+45 minutes" "+%M %H %d %m")
+            sed -i -E "s|- cron: .*|- cron: \\"$NEWCRON *\\"|" $DOG_FILE
+            git add $DOG_FILE
+            git commit -q -m "Backup Dog: re-leashed for 45 more minutes" || true
+            git pull --rebase -q || true
+            git push -q || true
+          }
           if [ "$STATUS" = "completed" ] && [ "$CONCLUSION" = "success" ]; then
             echo "Main finished clean. Sweeping the dog house..."
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/blog-watchdog.yml/runs?per_page=100" --jq ".workflow_runs[].id" | while read -r rid; do
@@ -136,15 +144,16 @@ jobs:
           fi
           if [ "$STATUS" != "completed" ]; then
             echo "Main is still out there. Re-leashing for another 45 minutes."
-            NEWCRON=$(date -u -d "+45 minutes" "+%M %H %d %m")
-            sed -i -E "s|- cron: .*|- cron: \\"$NEWCRON *\\"|" $DOG_FILE
-            git add $DOG_FILE
-            git commit -q -m "Backup Dog: re-leashed for 45 more minutes" || true
-            git pull --rebase -q || true
-            git push -q || true
+            releash
             exit 0
           fi
           echo "Main run did not make it (conclusion: $CONCLUSION)"
+          ACTIVE=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=20" --jq ".workflow_runs[] | select(.name == \\"${MAIN_WORKFLOW}\\") | select(.status == \\"queued\\" or .status == \\"in_progress\\") | .id" | head -1)
+          if [ -n "$ACTIVE" ]; then
+            echo "Another main run ($ACTIVE) is already on the job — backing off, not fetching a duplicate."
+            releash
+            exit 0
+          fi
           if [ "$REVIVALS_USED" -ge 1 ]; then
             echo "Already fetched help once — standing down. The daily schedule takes it from here."
             unleash
