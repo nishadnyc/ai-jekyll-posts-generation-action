@@ -94,6 +94,16 @@ excerpt: "First 100 characters of the generated article..."
 - **Skips repos without a README** — silently moves on if no README is found
 - **Fails loudly** — a generation error fails the run instead of being counted as a skip
 
+## How Articles Are Generated
+
+Generation is segmented, not one big prompt:
+
+1. The model first summarizes the project from its full README (the README is never truncated).
+2. The article is then written one section at a time against a fixed format (Introduction, Project Facts, Overview, Key Features, How It Works, Use Cases, Getting Started, Conclusion). Project Facts is assembled by code from GitHub metadata.
+3. A deterministic checker validates every section and the assembled article — structure, length, no leaked prompt text, no unfinished endings, and image URLs only from the README (the model decides whether to use any).
+4. A failing section goes through a bounded repair ladder (complaint → simplified → bullets-then-expand); optional sections may be skipped, and a per-article time budget plus a cross-repo circuit breaker keep failures bounded.
+5. Good articles are committed even if another repo fails; the run then still fails loudly.
+
 ## License
 
 MIT

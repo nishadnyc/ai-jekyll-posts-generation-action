@@ -66,6 +66,10 @@ runs:
       shell: bash
 
     - name: Commit and Push Changes
+      # Always commit what the generator produced, even when it exits 1:
+      # good articles are pushed first, then the failed generator step
+      # still fails the run loudly (never the other way round).
+      if: always()
       run: |
         git add _posts/ || true
         if git diff --cached --quiet; then
