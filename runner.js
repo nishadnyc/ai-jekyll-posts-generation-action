@@ -229,7 +229,7 @@ const SEGMENTS = [
     minWords: 60, maxWords: 170,
     keywords: ["overview", "about", "introduction", "what is"],
     guidance:
-      "Open the article: what the project is, the problem it solves, and why I built it. Plain paragraphs, no heading.",
+      "Open the article: what the project is and the problem it solves. Plain paragraphs, no heading.",
   },
   { id: "facts", heading: "Project Facts", mandatory: true, kind: "fact" },
   {
@@ -274,6 +274,34 @@ const SEGMENTS = [
       "Wrap up: what the project achieves and who should try it. End with a complete final sentence.",
   },
 ];
+
+// Opening variety. Left to itself, the model opens every article with
+// the same first-person formula ("I created X...", "I built X...") —
+// verified across all 11 posts of run 47984280269. Two defences: the
+// introduction prompt assigns each repo a rotating opening angle and
+// bans the formula outright, and the checker rejects formula openings
+// plus any opening that repeats one already used in this run.
+const OPENING_ANGLES = [
+  "Open with the problem this project solves, described plainly, and only then bring in the project itself.",
+  "Open by naming the project and saying what it is and what it does (for example: \"<project> is a ... that ...\").",
+  "Open with a concrete situation someone faces where this project is the answer.",
+  "Open with the manual work, friction, or frustration this project removes.",
+  "Open with the end result a user gets from this project, then explain that the project is how they get it.",
+];
+const FORMULA_OPENING_RE = /^\W{0,3}I\s+(created|built|developed|made|designed|wanted|started|wrote|crafted|launched)\b/i;
+const usedOpenings = new Set();
+
+function openingAngleFor(repoName) {
+  let h = 0;
+  for (const ch of repoName) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return OPENING_ANGLES[h % OPENING_ANGLES.length];
+}
+
+function openingKey(text) {
+  const first = (text.trim().split(/[.!?]/)[0] || "").toLowerCase();
+  return first.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean).slice(0, 5).join(" ");
+}
+
 
 // Phrases that mean the model leaked its instructions or talked about the
 // task instead of writing the article. Any hit fails the check.
@@ -354,6 +382,20 @@ function checkSegment(seg, text, imageWhitelist) {
     }
   } else if (/^#{1,4}\s+/m.test(text)) {
     failures.push("introduction must not contain a heading");
+  }
+
+  if (seg.id === "introduction") {
+    const firstSentence = text.trim().split(/[.!?]/)[0] || "";
+    if (FORMULA_OPENING_RE.test(firstSentence)) {
+      failures.push("opens with the first-person formula (\"I created/built/...\") - open with the problem, the tool, or a scenario instead");
+    } else {
+      const key = openingKey(text);
+      if (key && usedOpenings.has(key)) {
+        failures.push("repeats the opening of an earlier article from this run - vary the opening");
+      } else if (key) {
+        usedOpenings.add(key);
+      }
+    }
   }
 
   const words = wordCount(text);
@@ -523,6 +565,12 @@ function segmentPrompt(seg, ctx, { complaint = "", simplified = false } = {}) {
     seg.heading
       ? `- Start directly with the line "## ${seg.heading}" and nothing before it.`
       : `- No heading. Start directly with the first paragraph.`,
+    seg.id === "introduction"
+      ? `- Opening angle for this article: ${ctx.openingAngle}`
+      : null,
+    seg.id === "introduction"
+      ? `- NEVER begin with "I created", "I built", "I developed", "I made", "I wanted", or any other first-person creation formula. The first sentence must follow the opening angle above.`
+      : null,
     `- Length: between ${minW} and ${seg.maxWords} words.`,
     seg.bullets ? `- Use a bullet list with at least ${seg.bullets} bullets.` : null,
     `- Write only about this section's topic. Other sections of the article cover the rest.`,
@@ -687,6 +735,7 @@ async function generateArticle(repo, readme) {
     summary,
     images,
     startedAt,
+    openingAngle: openingAngleFor(repo.name),
     excerptFor(seg, simplified = false) {
       const key = seg.id + (simplified ? ":s" : "");
       if (!excerpts.has(key)) {
