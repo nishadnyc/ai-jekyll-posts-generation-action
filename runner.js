@@ -16,7 +16,7 @@ const ollamaModel = process.env.OLLAMA_MODEL || "gemma3:4b";
 // Per-article wall-clock budget for generation + repairs (ms). Repairs can
 // never push one article past this; the repo is abandoned for this run.
 const ARTICLE_TIME_BUDGET_MS =
-  parseInt(process.env.ARTICLE_TIME_BUDGET_MS || "", 10) || 40 * 60 * 1000;
+  parseInt(process.env.ARTICLE_TIME_BUDGET_MS || "", 10) || 90 * 60 * 1000;
 
 // FIX 1: Explicitly grab index [0] to extract ONLY the username string
 const repoEnv = process.env.GITHUB_REPOSITORY || "";

@@ -37,8 +37,9 @@ runs:
     # roughly 100 GB a month on the daily schedule. The cache is keyed
     # by the model input, and the daily run keeps it from ever hitting
     # GitHub's 7-day idle eviction.
-    - name: Cache the Ollama model
-      uses: actions/cache@v4
+    - name: Restore the Ollama model cache
+      id: ollama-cache
+      uses: actions/cache/restore@v4
       with:
         path: ~/.ollama/models
         key: ollama-models-${{ inputs.ollama-model }}
@@ -46,6 +47,7 @@ runs:
           ollama-models-
 
     - name: Start Ollama and pull model
+      id: ollama-pull
       run: |
         nohup ollama serve > ollama.log 2>&1 &
         for i in $(seq 1 60); do
@@ -92,3 +94,15 @@ runs:
           git push
         fi
       shell: bash
+
+    # Save the model cache even when generation failed: one bad article
+    # must not block the cache (and the 3.3 GB re-download) forever. The
+    # combined actions/cache step saved in a post-step that GitHub skips
+    # when an earlier step fails, which is why the cache never landed.
+    # Only save a model that was pulled in full, and only on a cache miss.
+    - name: Save the Ollama model cache
+      if: always() && steps.ollama-pull.outcome == 'success' && steps.ollama-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.ollama/models
+        key: ollama-models-${{ inputs.ollama-model }}
