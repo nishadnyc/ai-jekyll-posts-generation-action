@@ -302,6 +302,15 @@ function openingKey(text) {
   return first.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean).slice(0, 5).join(" ");
 }
 
+// Register an opening only once its article has passed final validation.
+// checkSegment() is deliberately pure: it must never record what it checks,
+// because the same intro is checked twice (segment generation, then final
+// validation) and a self-collision would fail every article.
+function registerOpening(text) {
+  const key = openingKey(text);
+  if (key) usedOpenings.add(key);
+}
+
 
 // Phrases that mean the model leaked its instructions or talked about the
 // task instead of writing the article. Any hit fails the check.
@@ -391,9 +400,7 @@ function checkSegment(seg, text, imageWhitelist) {
     } else {
       const key = openingKey(text);
       if (key && usedOpenings.has(key)) {
-        failures.push("repeats the opening of an earlier article from this run - vary the opening");
-      } else if (key) {
-        usedOpenings.add(key);
+        failures.push(`repeats the opening of an earlier article from this run - vary the opening (opening: "${key}")`);
       }
     }
   }
@@ -797,6 +804,7 @@ async function generateArticle(repo, readme) {
   if (skippedOptional.length) {
     console.log(`    assembled with optional segment(s) skipped: ${skippedOptional.join(", ")}`);
   }
+  registerOpening(texts.get("introduction"));
   return body;
 }
 
