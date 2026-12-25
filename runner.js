@@ -183,7 +183,8 @@ async function getReadme(repo) {
 // One call to the local Ollama API (started by the action, see action.yml).
 // Any failure here is a generation failure: it must fail the run loudly,
 // never silently skip (that is how the blog died quietly in Nov 2026).
-async function ollamaGenerate(prompt, numCtx) {
+async function ollamaGenerate(prompt, numCtx, label = "generation") {
+  assertPromptFits(prompt, numCtx, label);
   let res;
   try {
     res = await makeRequest(
@@ -489,10 +490,148 @@ function extractExcerpt(readme, keywords, maxChars) {
     .join("\n\n");
 }
 
+// [context-budget:start]
+// ---------------------------------------------------------------------------
+// Generic context budget (issue #23): a README can grow without limit (the
+// crawler-maze README hit 111k chars of number-heavy stats and its single
+// summary prompt blew past the 64k context — HTTP 400, every run since
+// 2026-12-16). No prompt is ever sent that estimates over budget, and an
+// oversized README is summarized by map-reduce instead of in one prompt:
+// split by headings into under-budget chunks, summarize EVERY chunk into
+// factual notes, combine the notes (re-reducing while they are still too
+// big), and build the final summary from the notes. Nothing is truncated —
+// the whole README is still read, just in pieces the model can hold.
+
+// Conservative token estimate. Digit-heavy text tokenizes at roughly
+// 1.6 chars/token (observed on the stats README: ~78k chars ≈ 48k tokens);
+// plain prose is closer to 4 chars/token, so this overestimates prose and
+// errs on the safe side everywhere.
+function estimateTokens(text) {
+  return Math.ceil((text || "").length / 1.6);
+}
+
+const PROMPT_OUTPUT_RESERVE = 1200; // room for the model's reply
+
+function assertPromptFits(prompt, numCtx, label) {
+  const est = estimateTokens(prompt);
+  if (est + PROMPT_OUTPUT_RESERVE > numCtx) {
+    const err = new Error(
+      `prompt for ${label} estimates ${est} tokens, over the ${numCtx} context budget — refusing to send it`,
+    );
+    err.isGenerationError = true;
+    throw err;
+  }
+}
+
+// A chunk must leave room for its instruction plus the notes it returns.
+const CHUNK_MAX_CHARS = 16000; // ≈10k estimated tokens, sent at num_ctx 16384
+// The final summary is built from source up to this estimate at 64k context.
+const SUMMARY_SOURCE_MAX_EST = 20000;
+
+function splitBlocks(text) {
+  const blocks = [];
+  let current = [];
+  for (const line of text.split("\n")) {
+    if (/^#{1,4}\s+/.test(line) && current.length) {
+      blocks.push(current.join("\n"));
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length) blocks.push(current.join("\n"));
+  return blocks;
+}
+
+function hardSplit(block, maxChars) {
+  if (block.length <= maxChars) return [block];
+  const pieces = [];
+  let cur = "";
+  for (const line of block.split("\n")) {
+    if (line.length > maxChars) {
+      if (cur) { pieces.push(cur); cur = ""; }
+      for (let i = 0; i < line.length; i += maxChars) pieces.push(line.slice(i, i + maxChars));
+    } else if (cur.length + line.length + 1 > maxChars) {
+      pieces.push(cur); cur = line;
+    } else {
+      cur = cur ? cur + "\n" + line : line;
+    }
+  }
+  if (cur) pieces.push(cur);
+  return pieces;
+}
+
+function chunkText(text, maxChars = CHUNK_MAX_CHARS) {
+  const pieces = splitBlocks(text).flatMap((b) => hardSplit(b, maxChars));
+  const chunks = [];
+  let cur = "";
+  for (const piece of pieces) {
+    if (cur && cur.length + piece.length + 2 > maxChars) {
+      chunks.push(cur); cur = piece;
+    } else {
+      cur = cur ? cur + "\n\n" + piece : piece;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+// [context-budget:end]
+
+async function summarizeChunk(repo, chunk, i, n, kind) {
+  const prompt =
+    `Project "${repo.name}". This is part ${i + 1} of ${n} of its ${kind}. ` +
+    `Extract factual notes about the PROJECT itself: what it is, what it does, its key features, how it works, and who it is for. ` +
+    `If this part is mostly reports, logs, statistics or raw data, note only what that data shows about the project, in one or two notes — never copy the data itself. ` +
+    `Output 3 to 6 short factual notes, one per line, no preamble, no headings, no bullet markers.\n\n` +
+    `${kind}:\n${chunk}`;
+  let last = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const text = await ollamaGenerate(prompt, 16384, `${kind} chunk ${i + 1}/${n}`);
+    last = text;
+    const clean = !LEAK_PHRASES.some((p) => text.toLowerCase().includes(p));
+    if (wordCount(text) >= 8 && clean) return text;
+    console.log(`    ${kind} chunk ${i + 1}/${n} attempt ${attempt} rejected (too short or leaked)`);
+  }
+  const err = new Error(`could not summarize ${kind} chunk ${i + 1}/${n} for ${repo.name}: ${last.slice(0, 120)}`);
+  err.isGenerationError = true;
+  err.failedSegment = "summary";
+  throw err;
+}
+
+async function mapReduceSummarySource(repo, readme) {
+  const chunks = chunkText(readme);
+  const covered = chunks.reduce((a, c) => a + c.length, 0);
+  console.log(
+    `    summary: README estimates ${estimateTokens(readme)} tokens — too big for one prompt; map-reduce over ${chunks.length} chunks (${covered} of ${readme.length} chars covered)`,
+  );
+  const notes = [];
+  for (let i = 0; i < chunks.length; i++) {
+    notes.push(await summarizeChunk(repo, chunks[i], i, chunks.length, "README"));
+  }
+  let combined = notes.join("\n");
+  for (let depth = 1; estimateTokens(combined) > SUMMARY_SOURCE_MAX_EST && depth <= 3; depth++) {
+    const sub = chunkText(combined);
+    console.log(`    summary: notes still estimate ${estimateTokens(combined)} tokens — reduce round ${depth} over ${sub.length} chunks`);
+    const subNotes = [];
+    for (let i = 0; i < sub.length; i++) {
+      subNotes.push(await summarizeChunk(repo, sub[i], i, sub.length, "NOTES"));
+    }
+    combined = subNotes.join("\n");
+  }
+  return combined;
+}
+
 // Step 1: summarize the whole project from the full README. The full
-// README always goes in (no cap — Nishad's rule); 64k context fits the
-// largest current README (~48k tokens) plus the summary.
+// README always goes in (no cap — Nishad's rule); when it outgrows the
+// context it is map-reduced into notes first (issue #23) and the summary
+// is built from those notes — still the whole README, read in pieces.
 async function generateSummary(repo, readme) {
+  let source = readme;
+  let sourceLabel = "README";
+  if (estimateTokens(readme) + PROMPT_OUTPUT_RESERVE + 500 > 65536) {
+    source = await mapReduceSummarySource(repo, readme);
+    sourceLabel = "README NOTES (condensed from the full README, read in chunks)";
+  }
   const nameVariants = [repo.name.toLowerCase(), repo.name.toLowerCase().replace(/[-_]+/g, " ")];
   const nameParts = repo.name.toLowerCase().split(/[-_]+/).filter(Boolean);
   const complaints = [];
@@ -510,8 +649,10 @@ async function generateSummary(repo, readme) {
       `This summary is an internal working note that later writing steps will rely on, so be factual and specific. ` +
       `No preamble: start directly with the first sentence of the summary. Output only the summary.\n\n` +
       (complaints.length ? `Previous attempts were rejected: ${complaints.join("; ")}. Fix all of that.\n\n` : "") +
-      `README:\n${readme}`;
-    let text = await ollamaGenerate(prompt, 65536);
+      `${sourceLabel}:\n${source}`;
+    const promptEst = estimateTokens(prompt) + PROMPT_OUTPUT_RESERVE;
+    const numCtx = promptEst <= 15000 ? 16384 : promptEst <= 30000 ? 32768 : 65536;
+    let text = await ollamaGenerate(prompt, numCtx, "summary");
     if (numbered) text = text.replace(/^\s*\d+\.\s+/gm, "").trim();
     // Name and leak checks run on the RAW text: the cleanups below must
     // never be able to strip the only mention of the project.
